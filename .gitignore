@@ -1,0 +1,20 @@
+# Downloads
+downloads/
+Downloads/
+
+# Python cache & compiled files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Logs
+logs/
+*.log
+
+# Environment variables
+.env
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
