@@ -171,5 +171,3 @@ inspecione o DOM da aula (F12) e recalibre:
 | `video_grabber.py` | Acha a URL do vídeo (DOM ou sniff de rede) e baixa via yt-dlp. |
 | `progress.py` | Grava/lê o log estruturado de progresso por curso (`_progress.jsonl`). |
 | `utils.py` | Sanitização de nomes de arquivo/pasta pro Windows. |
-#   S c r a p p e r - d e - C u r s o s  
- 
