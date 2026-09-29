@@ -9,27 +9,116 @@ import config
 log = logging.getLogger("video_grabber")
 
 
+def _frames_with_video(page: Page):
+    """
+    Frames que contêm a tag de vídeo. Na Hotmart o player roda num iframe
+    cross-origin, então o frame principal não tem <video> nenhum — procurar só
+    nele retorna zero e não é questão de esperar mais.
+    """
+    for frame in page.frames:
+        try:
+            if frame.locator(config.VIDEO_TAG_SELECTOR).count() > 0:
+                yield frame
+        except Exception:
+            continue  # frame pode ser destruído/navegar no meio da iteração
+
+
+def _pick_manifest(urls: list[str]) -> str | None:
+    """
+    Escolhe o manifest mestre entre as URLs capturadas.
+
+    O mestre lista todas as qualidades e deixa o yt-dlp pegar a melhor. As
+    variantes (uma qualidade só) também casam com '.m3u8' e costumam chegar
+    DEPOIS dele, então pegar a última URL vista significa baixar numa resolução
+    menor sem nenhum aviso. Segmentos fMP4/CMAF também casam com '.mp4', mais um
+    motivo pra priorizar em vez de confiar na ordem de chegada.
+    """
+    if not urls:
+        return None
+    for u in urls:
+        if "master" in u.lower():
+            return u
+    for u in urls:
+        if ".m3u8" in u:
+            return u
+    return urls[0]
+
+
+def _video_src_fallback(page: Page) -> str | None:
+    """
+    Último recurso: o src da própria tag <video>. Só vale se casar com os padrões
+    conhecidos — player com MSE (caso da Hotmart) põe um 'blob:https://...' aí,
+    que o yt-dlp não tem como baixar.
+    """
+    for frame in _frames_with_video(page):
+        try:
+            src = frame.locator(config.VIDEO_TAG_SELECTOR).first.get_attribute("src")
+        except Exception:
+            continue
+        if src and any(pat in src for pat in config.VIDEO_URL_PATTERNS):
+            return src
+    return None
+
+
 def get_video_url_from_dom(page: Page) -> str | None:
     """
-    Lê a URL do manifest direto do atributo <source src> do player — mais
-    rápido e confiável que sniffar rede (funciona mesmo sem tocar o vídeo).
+    Lê a URL do manifest direto do <source src> do player — mais rápido e
+    confiável que sniffar rede QUANDO o player expõe isso no DOM (caso da Hubla).
+
+    Player que alimenta o vídeo via MSE (Hotmart) nunca põe o .m3u8 no DOM: o
+    manifest só existe no tráfego de rede. Aqui isso retorna None por construção
+    e quem chama cai no sniff, que nesse caso é o único caminho — não é falha.
     """
-    try:
-        sources = page.locator(f"{config.VIDEO_TAG_SELECTOR} source").all()
+    for frame in _frames_with_video(page):
+        try:
+            sources = frame.locator(f"{config.VIDEO_TAG_SELECTOR} source").all()
+        except Exception:
+            continue
         for s in sources:
-            src = s.get_attribute("src")
+            try:
+                src = s.get_attribute("src")
+            except Exception:
+                continue
             if src and any(pat in src for pat in config.VIDEO_URL_PATTERNS):
                 return src
-    except Exception:
-        pass
     return None
+
+
+def _kickstart_player(page: Page) -> None:
+    """
+    Faz o player pedir o manifest.
+
+    O manifest é requisitado uma única vez, na inicialização do player. Quando a
+    navegação já aconteceu antes deste sniff começar — que é o caso normal — o
+    pedido ficou no passado e esperar não captura nada, por mais tempo que se
+    dê. Reinicializar o iframe (src = src) força um pedido novo com o listener
+    já no ar. Sem isso o sniff volta vazio mesmo com o vídeo tocando na tela.
+    """
+    sel = getattr(config, "PLAYER_IFRAME_SELECTOR", None)
+    if sel:
+        try:
+            page.evaluate(
+                "(s) => { const f = document.querySelector(s); if (f) f.src = f.src; }", sel
+            )
+            return
+        except Exception as e:
+            log.warning("Não consegui reinicializar o player (%s): %s", sel, e)
+
+    # Plataformas cujo player só pede o manifest depois de um play. O clique
+    # precisa ser DENTRO do iframe — no frame principal não há <video>.
+    for frame in _frames_with_video(page):
+        try:
+            frame.locator(config.VIDEO_TAG_SELECTOR).first.click(timeout=3000)
+            return
+        except Exception:
+            continue  # autoplay, ou seletor não bate neste frame — ok
 
 
 def sniff_video_url(page: Page) -> str | None:
     """
-    Fallback: escuta as respostas de rede enquanto a aula toca e captura a
-    URL do manifest/vídeo. Só é usado se get_video_url_from_dom não achar nada
-    (ex: player que só injeta o <source> depois do play).
+    Escuta as respostas de rede enquanto a aula toca e captura a URL do
+    manifest. O evento de response do Page cobre subframes, então isso alcança o
+    player dentro do iframe.
     """
     found_urls: list[str] = []
 
@@ -41,40 +130,22 @@ def sniff_video_url(page: Page) -> str | None:
     page.on("response", on_response)
 
     try:
-        # Garante que o player carregue: alguns sites só disparam o request
-        # de vídeo depois de um clique no player.
-        try:
-            page.locator(config.VIDEO_TAG_SELECTOR).first.click(timeout=3000)
-        except Exception:
-            pass  # player pode já estar autoplay, ou seletor não bate — ok
+        _kickstart_player(page)
 
-        page.wait_for_timeout(3000)
-        page.wait_for_function(
-            "document.querySelectorAll('video').length > 0 || true",
-            timeout=config.VIDEO_SNIFF_TIMEOUT,
-        )
+        waited = 0
+        while waited < config.VIDEO_SNIFF_TIMEOUT and not found_urls:
+            page.wait_for_timeout(500)
+            waited += 500
 
-        # dá um tempo curto extra para a rede disparar o manifest
-        for _ in range(int(config.VIDEO_SNIFF_TIMEOUT / 1000)):
-            if found_urls:
-                break
-            page.wait_for_timeout(1000)
+        # Com a primeira URL na mão, espera um instante pelas demais para que
+        # _pick_manifest decida sobre o conjunto todo, e não sobre a primeira
+        # que apareceu.
+        if found_urls:
+            page.wait_for_timeout(1500)
     finally:
         page.remove_listener("response", on_response)
 
-    if found_urls:
-        # geralmente a última URL capturada é o manifest "final" (qualidade escolhida)
-        return found_urls[-1]
-
-    # fallback: pega o src direto da tag <video>
-    try:
-        src = page.locator(config.VIDEO_TAG_SELECTOR).first.get_attribute("src")
-        if src:
-            return src
-    except Exception:
-        pass
-
-    return None
+    return _pick_manifest(found_urls) or _video_src_fallback(page)
 
 
 def download_video(video_url: str, out_dir: str, filename_no_ext: str) -> str | None:
