@@ -17,17 +17,18 @@ Depois faça login manualmente no curso, deixe a aula desejada aberta, e rode:
 import logging
 import os
 import re
-import sys
 from datetime import datetime
+from urllib.parse import urlparse
 
 from playwright.sync_api import sync_playwright, Page, TimeoutError as PWTimeout
 
 import config
 import hotmart
+import kiwify
 import progress
 from description import extract_description_markdown
 from utils import sanitize_filename
-from video_grabber import get_video_url_from_dom, sniff_video_url, download_video
+from video_grabber import get_video_url_from_dom, get_video_url_from_performance, sniff_video_url, download_video
 
 log = logging.getLogger("main")
 
@@ -68,6 +69,8 @@ def extract_course_name(page: Page) -> str | None:
     """
     if config.PLATFORM == "hotmart":
         return hotmart.extract_course_name(page)
+    if config.PLATFORM == "kiwify":
+        return kiwify.extract_course_name(page)
 
     try:
         page.wait_for_selector('nav a[href^="/m/"]', timeout=config.BREADCRUMB_TIMEOUT)
@@ -145,10 +148,17 @@ def extract_module_and_number(page: Page) -> tuple[str, str]:
     return module_name, lesson_number
 
 
-def save_description(lesson_dir: str, title: str, description_md: str) -> str:
-    """Retorna: 'sem_descricao', 'ja_existe' ou 'ok'."""
-    if not description_md:
-        log.info("Aula '%s' sem descrição — seguindo sem esse arquivo.", title)
+def save_description(lesson_dir: str, title: str, description_md: str, extra_md: str = "") -> str:
+    """
+    Retorna: 'sem_descricao', 'ja_existe' ou 'ok'.
+
+    `extra_md` são os links de materiais da aula, que entram no mesmo arquivo. Uma
+    aula pode ter link sem ter descrição (as de só material), e nesse caso o .md
+    é criado só com essa seção em vez de não ser criado.
+    """
+    corpo = "\n\n".join(p for p in (description_md, extra_md) if p)
+    if not corpo:
+        log.info("Aula '%s' sem descrição nem links — seguindo sem esse arquivo.", title)
         return "sem_descricao"
 
     path = os.path.join(lesson_dir, f"{sanitize_filename(title)}.md")
@@ -157,28 +167,43 @@ def save_description(lesson_dir: str, title: str, description_md: str) -> str:
         return "ja_existe"
 
     with open(path, "w", encoding="utf-8") as f:
-        f.write(f"# {title}\n\n{description_md}\n")
+        f.write(f"# {title}\n\n{corpo}\n")
     log.info("Descrição salva: %s", path)
     return "ok"
 
 
-def process_video(page: Page, lesson_dir: str, title: str) -> str:
-    """Retorna: 'ja_existe', 'ok', 'sem_url' ou 'falhou'."""
+def process_video(page: Page, lesson_dir: str, title: str, has_media: bool | None = None) -> str:
+    """Retorna: 'ja_existe', 'ok', 'sem_midia', 'drm', 'sem_url' ou 'falhou'."""
     expected_path = os.path.join(lesson_dir, f"{sanitize_filename(title)}.mp4")
     if os.path.exists(expected_path):
         log.info("Vídeo já existe — pulando: %s", expected_path)
         return "ja_existe"
 
+    # Aula que não tem vídeo nenhum (só material, por exemplo) não é falha: sem
+    # este atalho ela gastaria o sniff inteiro e entraria no resumo como erro.
+    if has_media is False:
+        log.info("Aula '%s' não tem vídeo — seguindo só com o resto.", title)
+        return "sem_midia"
+
     if config.PLATFORM == "hotmart" and hotmart.lesson_has_drm(page):
         log.warning("Aula '%s' tem DRM (playDrm=true) — o yt-dlp não baixa. Pulando o vídeo.", title)
         return "drm"
 
-    video_url = get_video_url_from_dom(page) or sniff_video_url(page)
+    video_url = get_video_url_from_dom(page)
+    if config.PLATFORM == "kiwify" and not video_url:
+        video_url = kiwify.embedded_video_url(page) or get_video_url_from_performance(page)
+    video_url = video_url or sniff_video_url(page)
     if not video_url:
         log.warning("Nenhuma URL de vídeo detectada para '%s' — pulando vídeo.", title)
         return "sem_url"
 
-    path = download_video(video_url, lesson_dir, sanitize_filename(title))
+    headers = None
+    if config.PLATFORM == "kiwify":
+        parsed = urlparse(page.url)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        headers = {"Referer": page.url, "Origin": origin}
+    log.info("Baixando vídeo da aula '%s'...", title)
+    path = download_video(video_url, lesson_dir, sanitize_filename(title), headers)
     if path:
         log.info("Vídeo salvo: %s", path)
         return "ok"
@@ -187,8 +212,18 @@ def process_video(page: Page, lesson_dir: str, title: str) -> str:
     return "falhou"
 
 
-def download_attachments(page: Page, lesson_dir: str) -> dict:
+def download_attachments(page: Page, lesson_dir: str, materials: list[dict] | None = None) -> dict:
     """Retorna {'total': N, 'ok': N, 'ja_existe': N, 'falhou': N}."""
+    if config.PLATFORM == "hotmart":
+        # Na Hotmart os materiais vivem numa aba própria que mistura arquivo e
+        # link externo, e o tipo tem que ser decidido antes do clique — nada a
+        # ver com os cards da Hubla.
+        return hotmart.download_materials(
+            page, lesson_dir, config.ATTACHMENT_DOWNLOAD_TIMEOUT, materials
+        )
+    if config.PLATFORM == "kiwify":
+        return kiwify.download_attachments(page, lesson_dir, config.ATTACHMENT_DOWNLOAD_TIMEOUT)
+
     result = {"total": 0, "ok": 0, "ja_existe": 0, "falhou": 0}
     cards = page.locator(config.ATTACHMENT_CARD_SELECTOR).all()
     result["total"] = len(cards)
@@ -225,59 +260,75 @@ def download_attachments(page: Page, lesson_dir: str) -> dict:
     return result
 
 
-def go_to_next_lesson(page: Page, current_title: str) -> bool:
-    """Retorna False quando não há próxima aula (fim do curso/módulo)."""
+_LESSON_CHANGED_JS = """(antes) => {
+    const p = location.pathname.split('/content/')[1];
+    return !!p && p.split('?')[0] !== antes;
+}"""
+
+
+def _lesson_hash(url: str) -> str | None:
+    try:
+        return url.split("/content/")[1].split("?")[0]
+    except IndexError:
+        return None
+
+
+def go_to_next_lesson(page: Page, current_title: str) -> str:
+    """
+    Avança uma aula. Retorna:
+      'ok'   — avançou
+      'fim'  — não há próxima aula (botão desabilitado ou ausente): fim normal
+      'erro' — devia ter avançado e não deu
+
+    'fim' e 'erro' são distintos de propósito. Enquanto os dois eram o mesmo
+    False, um timeout aqui encerrava a execução dizendo "fim do curso" e o resumo
+    final declarava "nenhuma falha" — foi assim que um run parou em 100 de 187
+    aulas parecendo ter concluído.
+    """
     try:
         if config.PLATFORM == "hotmart":
-            # Um modal aberto intercepta o ponteiro e o clique estoura o timeout,
-            # o que aqui embaixo seria lido como fim do curso.
+            # Um modal aberto intercepta o ponteiro e o clique estoura o timeout.
             hotmart.dismiss_dialog(page)
 
         next_btn = page.locator(config.NEXT_BUTTON_SELECTOR).first
         if next_btn.count() == 0 or not next_btn.is_visible(timeout=3000):
-            return False
+            return "fim"
 
         disabled_attr = getattr(config, "NEXT_BUTTON_DISABLED_ATTR", None)
         if disabled_attr:
             attr_name, attr_value = disabled_attr
             if (next_btn.get_attribute(attr_name) or "").lower() == attr_value:
-                return False  # última aula do curso
+                return "fim"  # última aula do curso
         elif config.NEXT_BUTTON_DISABLED_CLASS in (next_btn.get_attribute("class") or ""):
-            return False  # última aula do módulo/curso
+            return "fim"  # última aula do módulo/curso
 
+        hash_antes = _lesson_hash(page.url)
         next_btn.click(timeout=config.NEXT_PAGE_TIMEOUT)
 
-        # SPA client-side routing: espera o <h1> mudar de texto em vez de
-        # confiar em load state de página inteira.
+        # O sinal de que a navegação concluiu é a aula na URL mudar. É universal:
+        # vale pra aula com vídeo, sem vídeo, e pra duas aulas de mesmo título
+        # (onde esperar o <h1> mudar de texto nunca se satisfaria).
+        #
+        # Antes esperava-se o iframe do player, que NÃO existe nas aulas só de
+        # material ("Arquivo para Baixar" é uma delas) — o timeout virava "fim do
+        # curso" e a execução morria ali.
         page.wait_for_function(
-            """(oldTitle) => {
-                const h1 = document.querySelector('h1');
-                return h1 && h1.innerText.trim() !== oldTitle;
-            }""",
-            arg=current_title,
-            timeout=config.NEXT_PAGE_TIMEOUT,
+            _LESSON_CHANGED_JS, arg=hash_antes, timeout=config.NEXT_PAGE_TIMEOUT
         )
-
-        # "networkidle" não serve em toda plataforma: a Hotmart mantém
-        # telemetria em background (analytics, sentry, enquetes) e a rede nunca
-        # fica ociosa, então o wait estourava os 20s e o except abaixo lia isso
-        # como fim do curso — a execução morria na primeira aula. Onde há player
-        # em iframe, esperar ele montar é o sinal certo.
-        player_sel = getattr(config, "PLAYER_IFRAME_SELECTOR", None)
-        if player_sel:
-            page.wait_for_selector(player_sel, timeout=config.NEXT_PAGE_TIMEOUT)
-        else:
-            page.wait_for_load_state("networkidle", timeout=config.NEXT_PAGE_TIMEOUT)
-        return True
+        page.wait_for_selector("h1", timeout=config.NEXT_PAGE_TIMEOUT)
+        return "ok"
     except PWTimeout:
-        log.warning("Timeout ao avançar para próxima aula — assumindo fim do curso.")
-        return False
+        log.error(
+            "Timeout ao avançar da aula '%s'. NÃO é fim de curso — a navegação "
+            "quebrou aqui e as aulas seguintes não foram processadas.", current_title,
+        )
+        return "erro"
     except Exception as e:
-        log.warning("Não foi possível avançar de aula: %s", e)
-        return False
+        log.error("Não foi possível avançar da aula '%s': %s", current_title, e)
+        return "erro"
 
 
-def resume_to_last_lesson(page: Page) -> dict | None:
+def resume_to_last_lesson(page: Page, kiwify_entries: list[dict] | None = None) -> dict | None:
     """Navega até a última aula concluída (segundo o log de progresso) e avança uma vez.
 
     Devolve a entrada retomada para quem precisa continuar a numeração de onde parou."""
@@ -291,9 +342,14 @@ def resume_to_last_lesson(page: Page) -> dict | None:
 
     log.info("Retomando: última aula registrada foi '%s'. Navegando e avançando.", last.get("title"))
     page.goto(last["url"], wait_until="domcontentloaded", timeout=config.PAGE_LOAD_TIMEOUT)
+    if config.PLATFORM == "kiwify":
+        kiwify.wait_for_lesson(page)
+        if kiwify.go_to_next_lesson(page, kiwify_entries or []) != "ok":
+            log.warning("Não consegui avançar da última aula registrada — seguindo da aula atual mesmo assim.")
+        return last
     page.wait_for_selector(config.TITLE_SELECTOR, timeout=config.PAGE_LOAD_TIMEOUT)
     page.wait_for_selector(config.NEXT_BUTTON_SELECTOR, timeout=config.PAGE_LOAD_TIMEOUT)
-    if not go_to_next_lesson(page, last.get("title", "")):
+    if go_to_next_lesson(page, last.get("title", "")) != "ok":
         log.warning("Não consegui avançar da última aula registrada — seguindo da aula atual mesmo assim.")
     return last
 
@@ -310,7 +366,7 @@ def seed_course_name_from_disk() -> str | None:
     return subdirs[0] if len(subdirs) == 1 else None
 
 
-def run(max_modules: int | None = None, resume: bool = False):
+def run(max_modules: int | None = None, resume: bool = False, max_lessons: int | None = None):
     log_path = setup_logging()
     log.info("Log desta execução: %s", log_path)
 
@@ -322,14 +378,31 @@ def run(max_modules: int | None = None, resume: bool = False):
     lesson_seq = 0
     current_module_name: str | None = None
     module_numbers: dict[str, str] = {}
+    lesson_map: dict[str, dict] = {}
+    kiwify_entries: list[dict] = []
 
     with sync_playwright() as p:
         browser = p.chromium.connect_over_cdp(config.CDP_URL)
         context = browser.contexts[0]
-        page = context.pages[0]  # assume que é a aba com a aula aberta
+        page = (
+            next((p for p in context.pages if "kiwify" in urlparse(p.url).netloc), None)
+            if config.PLATFORM == "kiwify"
+            else context.pages[0]
+        )
+        if page is None:
+            raise RuntimeError("Nenhuma aba Kiwify aberta no Chrome conectado.")
+
+        if config.PLATFORM == "kiwify":
+            # The first page may have arrived through client-side navigation;
+            # reload clears older lessons' Resource Timing entries.
+            page.reload(wait_until="domcontentloaded", timeout=config.PAGE_LOAD_TIMEOUT)
+            kiwify.wait_for_lesson(page)
+            kiwify_entries = kiwify.course_map(page)
+            if kiwify.lesson_key(page.url) not in {entry["key"] for entry in kiwify_entries}:
+                raise RuntimeError("A aula Kiwify aberta não aparece na barra lateral.")
 
         if resume:
-            last = resume_to_last_lesson(page)
+            last = resume_to_last_lesson(page, kiwify_entries)
             if last and config.NUMBERING == "sequential":
                 # Sem semear, os contadores recomeçariam em 1 e o retomado
                 # colidiria com o que já está no disco (duas pastas "01 - ...").
@@ -337,7 +410,7 @@ def run(max_modules: int | None = None, resume: bool = False):
                 lesson_seq = int(last.get("lesson_number") or 0)
                 current_module_name = last.get("module")
 
-        for i in range(1, config.MAX_LESSONS + 1):
+        for i in range(1, min(config.MAX_LESSONS, max_lessons or config.MAX_LESSONS) + 1):
             log.info("=== Processando aula %d ===", i)
             page.wait_for_load_state("domcontentloaded", timeout=config.PAGE_LOAD_TIMEOUT)
 
@@ -349,30 +422,68 @@ def run(max_modules: int | None = None, resume: bool = False):
             if detected_course_name:
                 last_known_course_name = detected_course_name
             course_name = last_known_course_name or "Curso"
+
+            # Estrutura do curso pela API, UMA vez. Traz módulo, posição da aula,
+            # nome e hasPlayerMedia de tudo, e nada aqui depende do DOM ter
+            # renderizado — era por ler sidebar e <h1> cedo demais que pastas
+            # saíam com nome de widget de recomendação e módulo "Modulo".
+            if config.PLATFORM == "hotmart" and not lesson_map:
+                lesson_map = hotmart.course_map(page)
+            if config.PLATFORM == "kiwify":
+                kiwify.wait_for_lesson(page)
+                entry = next((e for e in kiwify_entries if e["key"] == kiwify.lesson_key(page.url)), None)
+                if entry is None:
+                    raise RuntimeError("A aula Kiwify atual não aparece no mapa do curso.")
+            else:
+                entry = lesson_map.get(_lesson_hash(page.url) or "") or {}
+
+            # Só consulta a API da aula quando o mapa não cobre esta aula (aula
+            # nova, ou /v1/navigation indisponível).
+            info = (
+                hotmart.lesson_info(page)
+                if config.PLATFORM == "hotmart" and not entry
+                else None
+            )
+
             if config.NUMBERING == "sequential":
-                if config.PLATFORM == "hotmart" and not module_numbers:
+                if config.PLATFORM == "hotmart" and not module_numbers and not lesson_map:
                     module_numbers = hotmart.module_number_map(page)
-                module_name = extract_module_name_above_title(page)
+                module_name = (
+                    entry.get("module_name")
+                    or (hotmart.lesson_module_name(info) if config.PLATFORM == "hotmart" else None)
+                    or extract_module_name_above_title(page)
+                )
                 if module_name != current_module_name:
                     current_module_name = module_name
                     module_seq += 1
                     lesson_seq = 0
                 lesson_seq += 1
-                # O número real da plataforma quando a sidebar o entrega; a
-                # contagem só cobre o que ela não numera.
-                module_number = module_numbers.get(module_name) or str(module_seq).zfill(2)
-
-                # A posição real na sidebar não depende de onde a execução
-                # começou; o contador só cobre o caso de ela não ser legível.
+                # Ordem real da plataforma quando ela é legível; o contador
+                # sequencial é só o último recurso.
+                module_number = (
+                    entry.get("module_number")
+                    or module_numbers.get(module_name)
+                    or str(module_seq).zfill(2)
+                )
                 lesson_number = (
-                    hotmart.lesson_number_in_module(page)
-                    if config.PLATFORM == "hotmart"
-                    else None
-                ) or str(lesson_seq).zfill(2)
+                    entry.get("lesson_number")
+                    or (
+                        hotmart.lesson_number_in_module(page)
+                        if config.PLATFORM == "hotmart"
+                        else None
+                    )
+                    or str(lesson_seq).zfill(2)
+                )
             else:
                 module_number = extract_module_number(page)
                 module_name, lesson_number = extract_module_and_number(page)
-            title = extract_title(page)
+            title = entry.get("lesson_name") or hotmart.lesson_title(info) or extract_title(page)
+
+            has_media = entry.get("has_media")
+            if config.PLATFORM == "kiwify":
+                has_media = kiwify.has_media(page)
+            elif has_media is None:
+                has_media = hotmart.lesson_has_media(info)
             log.info(
                 "Curso: %s | Módulo %s: %s | Aula %s: %s",
                 course_name, module_number, module_name, lesson_number, title,
@@ -392,15 +503,24 @@ def run(max_modules: int | None = None, resume: bool = False):
             )
             os.makedirs(lesson_dir, exist_ok=True)
 
+            # A aba de materiais é lida antes de salvar a descrição porque os
+            # links externos entram no mesmo .md da aula. Ler aqui também evita
+            # abrir a aba duas vezes: a lista é reaproveitada no download.
+            materials = hotmart.list_materials(page) if config.PLATFORM == "hotmart" else []
+
             description_md = (
                 hotmart.extract_description_markdown(page)
                 if config.PLATFORM == "hotmart"
+                else kiwify.extract_description_markdown(page)
+                if config.PLATFORM == "kiwify"
                 else extract_description_markdown(page)
             )
-            desc_status = save_description(lesson_dir, title, description_md)
+            desc_status = save_description(
+                lesson_dir, title, description_md, hotmart.links_markdown(materials)
+            )
 
-            video_status = process_video(page, lesson_dir, title)
-            attach_status = download_attachments(page, lesson_dir)
+            video_status = process_video(page, lesson_dir, title, has_media)
+            attach_status = download_attachments(page, lesson_dir, materials)
 
             processed += 1
             entry_summary = f"{module_name} / {title}"
@@ -427,8 +547,22 @@ def run(max_modules: int | None = None, resume: bool = False):
                 attachments=attach_status,
             )
 
-            if not go_to_next_lesson(page, title):
-                log.info("Fim do módulo (ou botão 'próxima aula' não encontrado).")
+            if max_lessons is not None and processed >= max_lessons:
+                log.info("Limite de %d aula(s) atingido.", max_lessons)
+                break
+            nav = (
+                kiwify.go_to_next_lesson(page, kiwify_entries)
+                if config.PLATFORM == "kiwify"
+                else go_to_next_lesson(page, title)
+            )
+            if nav == "fim":
+                log.info("Fim do curso — nenhuma aula seguinte encontrada.")
+                break
+            if nav == "erro":
+                failures.append(
+                    f"{entry_summary} — NAVEGAÇÃO INTERROMPIDA aqui; as aulas seguintes "
+                    f"não foram processadas (rode de novo pra continuar)"
+                )
                 break
 
         log.info("=== Resumo ===")
@@ -443,4 +577,12 @@ def run(max_modules: int | None = None, resume: bool = False):
 
 
 if __name__ == "__main__":
-    run(resume="--resume" in sys.argv)
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Backup offline de cursos")
+    parser.add_argument("--resume", action="store_true", help="continuar após a última aula registrada")
+    parser.add_argument("--max-lessons", type=int, help="processar no máximo N aulas")
+    args = parser.parse_args()
+    if args.max_lessons is not None and args.max_lessons < 1:
+        parser.error("--max-lessons deve ser maior que zero")
+    run(resume=args.resume, max_lessons=args.max_lessons)

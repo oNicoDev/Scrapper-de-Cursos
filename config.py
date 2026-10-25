@@ -77,6 +77,8 @@ MAX_LESSONS = 500
 #     $env:SCRAPER_PLATFORM = "hotmart"; python main.py
 #
 PLATFORM = os.environ.get("SCRAPER_PLATFORM", "hubla").lower()
+if PLATFORM not in {"hubla", "hotmart", "kiwify"}:
+    raise ValueError(f"SCRAPER_PLATFORM desconhecida: {PLATFORM}")
 
 if PLATFORM == "hotmart":
     # O player roda em iframe cross-origin e monta o vídeo via MSE, então o
@@ -118,8 +120,17 @@ if PLATFORM == "hotmart":
     NEXT_BUTTON_SELECTOR = 'a[aria-label="Próxima"]'
     NEXT_BUTTON_DISABLED_ATTR = ("aria-disabled", "true")
 
-    # Nenhuma aula com anexo apareceu na inspeção — este seletor é um palpite
-    # que casa com nada, de propósito. O hotmart.py loga as abas extras que
-    # encontrar durante a execução, que é por onde os materiais devem aparecer.
-    ATTACHMENT_CARD_SELECTOR = "[data-test=lesson-attachment]"
-    ATTACHMENT_FILENAME_SELECTOR = "[data-test=lesson-attachment-name]"
+    # Os materiais da Hotmart não são cards soltos abaixo da descrição como na
+    # Hubla: são uma aba "Materiais" ao lado de "Descrição", com arquivo e link
+    # externo misturados na mesma lista. Dois seletores não davam conta, então
+    # quem trata isso é hotmart.download_materials — ver os seletores
+    # MATERIALS_* em hotmart.py. Estes dois ficam sem uso no perfil Hotmart.
+    ATTACHMENT_CARD_SELECTOR = None
+    ATTACHMENT_FILENAME_SELECTOR = None
+
+elif PLATFORM == "kiwify":
+    # A versão atual da área de membros expõe a lista ordenada de aulas na
+    # sidebar. Títulos, descrição, anexos e navegação ficam em kiwify.py.
+    NUMBERING = "sequential"
+    TITLE_SELECTOR = "#lesson__metadata h3"
+    EXTRA_HTTP_HEADERS = {}

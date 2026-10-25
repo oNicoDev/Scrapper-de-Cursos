@@ -1,5 +1,6 @@
 import logging
 import os
+import urllib.parse
 
 import yt_dlp
 from playwright.sync_api import Page
@@ -7,6 +8,24 @@ from playwright.sync_api import Page
 import config
 
 log = logging.getLogger("video_grabber")
+
+
+def _looks_like_video(url: str) -> bool:
+    """
+    Casa VIDEO_URL_PATTERNS contra o PATH da URL, nunca contra a URL inteira.
+
+    A query string do iframe do player carrega o nome do arquivo de vídeo
+    (`cur=13 - Plano 10k.mp4`). Comparando a URL toda, a própria URL do embed
+    casava com ".mp4" e era capturada como se fosse o vídeo — o yt-dlp recebia a
+    página do player e respondia "Unsupported URL". Atinge qualquer aula cujo
+    vídeo tenha a extensão no nome, que é hábito de nomeação do produtor, não
+    exceção.
+    """
+    try:
+        path = urllib.parse.urlparse(url).path.lower()
+    except Exception:
+        return False
+    return any(pat.lower() in path for pat in config.VIDEO_URL_PATTERNS)
 
 
 def _frames_with_video(page: Page):
@@ -35,11 +54,20 @@ def _pick_manifest(urls: list[str]) -> str | None:
     """
     if not urls:
         return None
+
+    # Compara pelo path: o nome do arquivo de vídeo aparece na query string do
+    # player, então "master" ou ".m3u8" na URL inteira pode não ser o manifest.
+    def path_of(u: str) -> str:
+        try:
+            return urllib.parse.urlparse(u).path.lower()
+        except Exception:
+            return ""
+
     for u in urls:
-        if "master" in u.lower():
+        if "master" in path_of(u):
             return u
     for u in urls:
-        if ".m3u8" in u:
+        if ".m3u8" in path_of(u):
             return u
     return urls[0]
 
@@ -55,7 +83,7 @@ def _video_src_fallback(page: Page) -> str | None:
             src = frame.locator(config.VIDEO_TAG_SELECTOR).first.get_attribute("src")
         except Exception:
             continue
-        if src and any(pat in src for pat in config.VIDEO_URL_PATTERNS):
+        if src and _looks_like_video(src):
             return src
     return None
 
@@ -79,9 +107,22 @@ def get_video_url_from_dom(page: Page) -> str | None:
                 src = s.get_attribute("src")
             except Exception:
                 continue
-            if src and any(pat in src for pat in config.VIDEO_URL_PATTERNS):
+            if src and _looks_like_video(src):
                 return src
     return None
+
+
+def get_video_url_from_performance(page: Page) -> str | None:
+    """Reuse manifests requested before the sniffer attached (Kiwify's MSE player)."""
+    try:
+        urls = page.evaluate(
+            """() => performance.getEntriesByType('resource')
+                .map(entry => entry.name)
+                .filter(url => /\\.m3u8(?:$|\\?)/i.test(url))"""
+        )
+    except Exception:
+        return None
+    return _pick_manifest([url for url in urls if _looks_like_video(url)])
 
 
 def _kickstart_player(page: Page) -> None:
@@ -124,7 +165,7 @@ def sniff_video_url(page: Page) -> str | None:
 
     def on_response(response):
         url = response.url
-        if any(pat in url for pat in config.VIDEO_URL_PATTERNS):
+        if _looks_like_video(url):
             found_urls.append(url)
 
     page.on("response", on_response)
@@ -148,7 +189,8 @@ def sniff_video_url(page: Page) -> str | None:
     return _pick_manifest(found_urls) or _video_src_fallback(page)
 
 
-def download_video(video_url: str, out_dir: str, filename_no_ext: str) -> str | None:
+def download_video(video_url: str, out_dir: str, filename_no_ext: str,
+                   http_headers: dict | None = None) -> str | None:
     """Baixa via yt-dlp usando os cookies da sessão do navegador (login já feito manualmente)."""
     os.makedirs(out_dir, exist_ok=True)
     outtmpl = os.path.join(out_dir, f"{filename_no_ext}.%(ext)s")
@@ -157,9 +199,11 @@ def download_video(video_url: str, out_dir: str, filename_no_ext: str) -> str | 
         "outtmpl": outtmpl,
         "merge_output_format": "mp4",
         "quiet": True,
+        "noprogress": True,
         "no_warnings": True,
         "retries": 3,
-        "http_headers": getattr(config, "EXTRA_HTTP_HEADERS", {}),
+        "concurrent_fragment_downloads": 8,
+        "http_headers": http_headers if http_headers is not None else getattr(config, "EXTRA_HTTP_HEADERS", {}),
     }
     if config.COOKIES_FROM_BROWSER:
         ydl_opts["cookiesfrombrowser"] = (config.COOKIES_FROM_BROWSER,)

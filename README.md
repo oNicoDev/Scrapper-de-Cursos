@@ -4,16 +4,28 @@ Script que abre uma aula já carregada no seu Chrome, extrai título/descrição
 baixa o vídeo e os anexos, e avança automaticamente pra próxima aula — criando
 uma cópia local organizada por curso/módulo/aula.
 
-Suporta **Hubla** (app.hub.la) e **Hotmart Club** (hotmart.com/…/club/…). A
-Hubla é o padrão; pra Hotmart, defina a variável de ambiente antes de rodar:
+Suporta **Hubla** (app.hub.la), **Hotmart Club** (hotmart.com/…/club/…) e a
+**área de membros atual da Kiwify** (members.kiwify.com). A Hubla é o padrão;
+para as outras plataformas, defina a variável de ambiente antes de rodar:
 
 ```
 $env:SCRAPER_PLATFORM = "hotmart"
 python main.py
 ```
 
-Pra uma terceira plataforma, veja "Adaptando para outra plataforma" no fim
-deste documento.
+Para Kiwify:
+
+```
+$env:SCRAPER_PLATFORM = "kiwify"
+python main.py
+```
+
+Abra uma aula do curso na janela de Chrome com depuração remota antes de rodar.
+O perfil Kiwify lê a lista ordenada de aulas na barra lateral, inclusive em
+módulos fechados, e visita cada aula na sequência. Aulas só com texto ou anexo
+seguem no fluxo sem serem marcadas como falha de vídeo. Foi validado na versão
+atual de `members.kiwify.com`; áreas antigas e domínios personalizados ainda
+precisam de verificação com uma aula real.
 
 ---
 
@@ -62,9 +74,12 @@ Em outro terminal, dentro da pasta do projeto:
 python main.py
 ```
 
-O script vai processar a aula aberta, avançar automaticamente pra próxima
-(usando o botão de "próximo conteúdo" do player) e repetir até acabar o curso
-ou até o botão de próxima aula ficar desabilitado.
+Para fazer um teste curto antes de baixar todo o curso, use
+`python main.py --max-lessons 1`. O mesmo limite funciona com `--resume`.
+
+O script vai processar a aula aberta e avançar automaticamente até o fim do
+curso. Na Kiwify, ele segue a ordem das aulas na barra lateral; nas outras
+plataformas, usa o controle de próxima aula da página.
 
 Pra interromper no meio, feche o terminal ou `Ctrl+C`. Nenhum trabalho já
 salvo em disco é perdido.
@@ -80,6 +95,25 @@ downloads/
         {Título da Aula}.mp4
         {anexos com o nome original, ex: Ebook.pdf}
 ```
+
+### Materiais da aula (Hotmart)
+
+A aba "Materiais" da Hotmart mistura duas coisas, e cada uma tem um destino:
+
+- **Arquivo** (xlsx, pdf…) é baixado pra pasta da aula com o nome original.
+- **Leitura complementar** (Google Docs, MindMeister…) não é arquivo: o link vai
+  pra uma seção `## Materiais complementares` no fim do `.md` da aula.
+
+Por isso uma aula pode ter `.md` sem ter descrição — as aulas que são só
+material geram o `.md` apenas com essa seção. Aulas assim também não têm vídeo, e
+o scraper detecta isso pela API (`hasMedia`) em vez de gastar o timeout de sniff
+pra concluir que não há o que baixar.
+
+A lista de materiais vem da API (`/v1/pages/{hash}/complementary-content`), não da
+tela. Isso é deliberado: ler do DOM logo depois de trocar de aula pegava a página
+antes das abas renderizarem, e "aba ainda não existe" era indistinguível de "esta
+aula não tem materiais" — o scraper perdia material em silêncio. A API responde a
+mesma coisa independentemente do estado do render.
 
 ## 5. Logs e retomada
 
@@ -122,12 +156,33 @@ downloads/
 
 ### Pendências em aberto
 
-- **Anexos na Hotmart nunca foram testados.** Nenhuma aula inspecionada durante
-  a adaptação tinha material, então `ATTACHMENT_CARD_SELECTOR` /
-  `ATTACHMENT_FILENAME_SELECTOR` no perfil Hotmart são placeholders que casam
-  com nada **de propósito** — não são seletores quebrados. Os materiais devem
-  aparecer como uma aba extra ao lado de "Descrição" em `#lesson-tabs`; quando
-  aparecer uma aula com anexo, é só mapear a aba e preencher os dois seletores.
+- **Nem toda aula tem player, e isso afeta mais do que o download do vídeo.** As
+  aulas de só material (ex: "Arquivo para Baixar", no módulo 09) não têm
+  `#hotmart-player-embed` nenhum. Qualquer espera por esse iframe como se fosse
+  obrigatório estoura timeout nelas. Foi o que truncou um run em 100 de 187 aulas:
+  `go_to_next_lesson` esperava o player pra confirmar que a navegação concluiu, o
+  timeout caía no `except PWTimeout`, e o código tratava isso como fim do curso —
+  reportando "Nenhuma falha detectada". Hoje o sinal de navegação é a aula na URL
+  mudar (universal), e `go_to_next_lesson` devolve `'fim'`/`'erro'` separados, pra
+  que quebra de navegação entre no resumo em vez de passar por fim normal.
+- **Padrão de URL de vídeo casa contra o PATH, nunca contra a URL inteira.** O
+  nome do arquivo de vídeo viaja na query string do iframe
+  (`&cur=13 - Plano 10k.mp4`), então comparar a URL toda fazia a própria URL do
+  embed casar com `.mp4` e ser capturada como se fosse o vídeo — o yt-dlp recebia
+  a página do player e respondia "Unsupported URL". Ver `_looks_like_video` em
+  `video_grabber.py`. Vale pra qualquer plataforma: o produtor nomear o vídeo com
+  a extensão é hábito comum, não exceção.
+- **O download do arquivo depende do clique, e isso não tem como fugir.** A API
+  lista nome e tamanho dos anexos, mas não a URL — ela é assinada só no clique do
+  botão. Então o caminho do arquivo é: API diz o que deve existir, DOM entrega. A
+  vantagem é que a divergência entre os dois é detectável, e o código trata como
+  falha (nunca como "não tem material"): aba que não aparece, arquivo que a API
+  lista mas não está na tela, e byte count diferente do esperado todos geram
+  `ERROR` no log e entram no resumo final.
+- **O leitor de materiais no DOM continua como fallback** e esse sim depende das
+  props internas do React (`materialType` no `__reactProps$…` do `<li>`), com o
+  ícone do botão como segunda linha. Só roda se a API falhar — se isso acontecer
+  junto de uma mudança no React, o log avisa (`API de materiais indisponível`).
 - **Pastas de teste com numeração antiga** ficaram em
   `downloads/Curso nº1 do Brasil de Rocket League!/04 - Conquistando Champion/`:
   `01 - Consistência…` deveria ser `03`, `02 - Mecânicas…` deveria ser `04` e
@@ -148,7 +203,11 @@ inspecione o DOM da aula (F12) e recalibre:
 - `MODULE_NUMBER_SELECTOR`: onde fica o número do módulo (se a plataforma
   mostrar isso separado do nome do módulo).
 - `ATTACHMENT_CARD_SELECTOR` / `ATTACHMENT_FILENAME_SELECTOR`: cards de anexo
-  e onde fica o nome do arquivo dentro do card.
+  e onde fica o nome do arquivo dentro do card. Servem pro caso simples (Hubla),
+  em que cada anexo é um card clicável que dispara o download. Se na plataforma
+  nova os materiais ficarem numa aba, misturados com links externos, dois
+  seletores não bastam — veja `download_materials` em `hotmart.py`, que é a
+  versão desse caso.
 - `VIDEO_URL_PATTERNS` e a função `get_video_url_from_dom` em
   `video_grabber.py`: confira se o `<video><source src=...>` já expõe a URL
   do manifest; senão o script cai automaticamente no fallback de sniff de
@@ -167,7 +226,8 @@ inspecione o DOM da aula (F12) e recalibre:
 | `main.py` | Orquestra o loop: extrai dados, decide pastas, chama os outros módulos, salva progresso. |
 | `config.py` | Todos os seletores e parâmetros ajustáveis, com o perfil por plataforma (`SCRAPER_PLATFORM`) no fim. |
 | `description.py` | Converte a descrição da aula (BlockNote, Hubla) pra markdown. |
-| `hotmart.py` | Extração específica da Hotmart Club: nome do curso, mapa de módulos, posição da aula, detecção de DRM e descrição. |
+| `hotmart.py` | Extração específica da Hotmart Club: nome do curso, mapa de módulos, posição da aula, detecção de DRM e de aula sem vídeo, descrição e materiais (arquivos + links). |
+| `kiwify.py` | Extração da área de membros atual da Kiwify: mapa e ordem das aulas, descrição, anexos e navegação. |
 | `video_grabber.py` | Acha a URL do vídeo (DOM ou sniff de rede) e baixa via yt-dlp. |
 | `progress.py` | Grava/lê o log estruturado de progresso por curso (`_progress.jsonl`). |
 | `utils.py` | Sanitização de nomes de arquivo/pasta pro Windows. |
